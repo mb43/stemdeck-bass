@@ -326,6 +326,10 @@ def bar_lines(beats: list[float], bars: list[dict]) -> list[dict]:
         while ci + 1 < len(changes) and changes[ci + 1]["beat"] <= i:
             ci += 1
         n = max(1, changes[ci]["n"])
+        # A mark is where a bar starts, so the bar before it stops there: a
+        # song that begins on beat four has a bar of one beat first.
+        if ci + 1 < len(changes):
+            n = min(n, changes[ci + 1]["beat"] - i)
         out.append({"t": beats[i], "beat": i, "beats": n})
         i += n
     return out
@@ -470,6 +474,8 @@ def tab_text(
     notes = data.get("notes") or []
     bars = data.get("bars") or []
     names = data.get("tuning") or list(STRING_NAMES)
+    # guitar_tab's payload names itself; this module's own is the bass.
+    stem = data.get("instrument") or "bass"
 
     head: list[str] = []
     if title:
@@ -479,16 +485,16 @@ def tab_text(
         facts.append(f"{int(round(float(bpm)))} BPM")
     if key:
         facts.append(str(key))
-    facts.append("4-string bass, standard tuning (E A D G)")
+    facts.append(data.get("label") or "4-string bass, standard tuning (E A D G)")
     if data.get("duration"):
         facts.append(_mmss(float(data["duration"])))
     head.append(" | ".join(facts))
-    head.append("Transcribed from the separated bass stem by StemDeck.")
+    head.append(f"Transcribed from the separated {stem} stem by StemDeck.")
     head.append("Machine transcription -- check it by ear before you learn it.")
     head.append("")
 
     if not notes:
-        return "\n".join(head + ["(no bass line detected in this stem)", ""])
+        return "\n".join(head + [f"(no {stem} line detected in this stem)", ""])
 
     if not bars:
         bars = [{"t": 0.0, "beat": 0, "beats": 4}]
@@ -497,22 +503,34 @@ def tab_text(
     # without turning every bar into a page. Every cell is two characters wide
     # so a 12th-fret note cannot be misread as a 1 followed by a 2.
     SUB = 4
-    CELL = 2
-    LABEL = 2  # "G|"
+    # The guitar lives above the 9th fret often enough that its cells get a dash
+    # after a two-figure fret as well.
+    CELL = 3 if stem == "guitar" and any(n["fret"] > 9 for n in notes) else 2
+    WIDE = max(len(name) for name in names)
+    LABEL = WIDE + 1  # "G|"
     end_of_song = data.get("duration") or (notes[-1]["t"] + notes[-1]["d"])
 
     blocks = []
+    # A downbeat heard a few milliseconds early belongs to the bar it starts,
+    # so a bar takes notes from half a cell before its line to half a cell
+    # before the next one.
+    take_from = None
     for i, b in enumerate(bars):
         start_t = b["t"]
         end_t = bars[i + 1]["t"] if i + 1 < len(bars) else end_of_song
         cells = max(1, int(b.get("beats", 4))) * SUB
         span = max(1e-6, end_t - start_t)
+        half = span / cells / 2
+        if take_from is None:
+            take_from = start_t - half
+        take_to = end_t - half if i + 1 < len(bars) else end_t
         grid = [["-" * CELL] * cells for _ in names]
         for n in notes:
-            if not (start_t <= n["t"] < end_t):
+            if not (take_from <= n["t"] < take_to):
                 continue
-            cell = min(cells - 1, int(round((n["t"] - start_t) / span * cells)))
+            cell = max(0, min(cells - 1, int(round((n["t"] - start_t) / span * cells))))
             grid[n["string"]][cell] = str(n["fret"]).ljust(CELL, "-")[:CELL]
+        take_from = take_to
         blocks.append(
             {
                 "rows": ["".join(row) for row in grid],
@@ -536,7 +554,7 @@ def tab_text(
             marks += str(bar["number"]).ljust(len(bar["rows"][0]) + 1)
         lines.append(f"{marks.rstrip()}".ljust(LABEL + row_width) + f"  [{_mmss(row[0]['t'])}]")
         for si, name in enumerate(names):
-            lines.append(f"{name}|" + "|".join(bar["rows"][si] for bar in row) + "|")
+            lines.append(f"{name.ljust(WIDE)}|" + "|".join(bar["rows"][si] for bar in row) + "|")
         lines.append("")
         row, row_width = [], 0
 

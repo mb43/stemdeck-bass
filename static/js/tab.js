@@ -1,6 +1,6 @@
-/* Bass TAB lane.
+/* The TAB lane, for the bass or the guitar.
  *
- * The transcription comes from the server (one pYIN pass, cached per job); this
+ * The transcription comes from the server (one pass, cached per job); this
  * module is the notation. It draws to a canvas rather than laying out monospace
  * text because the lane has to move with the audio: a character grid can only
  * put a note at a whole character, which at any readable font size is tens of
@@ -12,17 +12,24 @@
 
 import * as state from "./state.js";
 import * as tabData from "./tabData.js";
-import { rotate as rotateFretboard } from "./fretboard.js";
+import { isCloseUp, isWide, rotate as rotateFretboard, toggleCloseUp } from "./fretboard.js";
 import { storeGet, storeSet } from "./utils.js";
 
 const panel = document.getElementById("bass-view");
 const canvas = document.getElementById("tab-canvas");
 const statusEl = document.getElementById("tab-status");
-// The toggle lives on the Bass lane in the mixer, not in the chrome: the tab
-// belongs to that stem, so its switch belongs on that stem's row.
-let chip = null;
+const titleEl = panel?.querySelector(".bassview-title");
+const guitarOnly = document.getElementById("tab-guitar-options");
+const tuningSel = document.getElementById("tab-tuning");
+const customInput = document.getElementById("tab-tuning-custom");
+const styleSel = document.getElementById("tab-style");
+const capoSel = document.getElementById("tab-capo");
+// The toggles live on the Bass and Guitar lanes in the mixer, not in the
+// chrome: a tab belongs to its stem, so its switch belongs on that stem's row.
+const chips = new Map();   // instrument -> button
 const closeBtn = document.getElementById("tab-close");
 const rotateBtn = document.getElementById("tab-rotate");
+const closeUpBtn = document.getElementById("tab-closeup");
 const followBtn = document.getElementById("tab-follow");
 const grip = document.getElementById("bassview-grip");
 const fretSlot = document.getElementById("bassview-fret");
@@ -32,7 +39,6 @@ const redoBtn = document.getElementById("tab-redo");
 const zoomInBtn = document.getElementById("tab-zoom-in");
 const zoomOutBtn = document.getElementById("tab-zoom-out");
 
-const STRINGS = 4;
 const GUTTER = 30;            // left column holding the string letters
 const PLAYHEAD_FRAC = 0.28;   // where "now" sits across the lane
 const MIN_PPS = 30;
@@ -41,15 +47,15 @@ const MAX_PPS = 420;
 // so the shape you can hear and the notes you have to play are one picture.
 const WAVE_FRAC = 0.34;
 
-let data = null;      // the transcription for `loadedJobId`
-let loadedJobId = null;
+let data = null;      // the transcription for `loadedKey`
+let loadedKey = null; // tabData.keyOf: which job, which instrument
 let loading = false;
 let open = false;
 let raf = null;
 let pps = 120;        // pixels per second
 let dpr = 1;
-let peaks = null;      // [min, max] buckets for the bass stem
-let peaksJob = null;
+let peaks = null;      // [min, max] buckets for the stem being shown
+let peaksKey = null;
 // Seconds of scroll away from the playhead. Zero means the view follows the
 // music; dragging pushes it off and the Follow button brings it back.
 let pan = 0;
@@ -69,7 +75,10 @@ const PALETTE = {
   dim: colour("--muted", "#8a939c"),
   accent: colour("--accent", "#f4b740"),
   bass: colour("--bass", "#eab308"),
+  guitar: colour("--guitar", "#22c55e"),
 };
+
+const strings = () => data?.tuning?.length ?? (tabData.getInstrument() === "guitar" ? 6 : 4);
 
 function setStatus(text) {
   if (statusEl) statusEl.textContent = text || "";
@@ -87,21 +96,24 @@ async function load(jobId, { refresh = false } = {}) {
   if (!jobId || loading) return;
   loading = true;
   data = null;
-  loadedJobId = jobId;
+  const key = tabData.keyOf(jobId);
+  loadedKey = key;
+  const name = tabData.getInstrument();
   setStatus(
     tabData.peek(jobId) || refresh
-      ? refresh ? "Transcribing again…" : "Reading the bass line…"
-      : "Transcribing the bass stem — first time only, this takes a minute…",
+      ? refresh ? "Transcribing again…" : `Reading the ${name} line…`
+      : `Transcribing the ${name} stem — first time only, this takes a minute…`,
   );
   draw();
   try {
     const payload = await tabData.load(jobId, { refresh });
     // The studio may have moved on while pYIN was running.
-    if (state.currentJobId !== jobId) return;
+    if (tabData.keyOf(state.currentJobId) !== key) return;
     data = payload;
-    const n = data.notes?.length ?? 0;
-    setStatus(n ? `${n} notes · standard tuning · machine transcription, trust your ears` : "No bass line found in this stem");
+    setStatus(describe(data));
+    syncOptions();
   } catch (err) {
+    if (tabData.keyOf(state.currentJobId) !== key) return;
     data = null;
     setStatus(`Could not transcribe this track: ${err.message}`);
   } finally {
@@ -110,15 +122,98 @@ async function load(jobId, { refresh = false } = {}) {
   }
 }
 
+/** One line on what was found, and on what was left out. */
+function describe(d) {
+  const name = tabData.getInstrument();
+  const n = d.notes?.length ?? 0;
+  const low = d.tooLow
+    ? `${d.tooLow} notes are below the lowest string, try a lower tuning`
+    : "";
+  if (!n) return low || `No ${name} line found in this stem`;
+  return [
+    `${n} notes`,
+    name === "bass" ? "standard tuning" : "",
+    low,
+    d.unplayable ? `${d.unplayable} left out as unplayable` : "",
+    Math.abs(d.cents ?? 0) >= 15 ? `recording is ${Math.abs(d.cents)} cents ${d.cents > 0 ? "sharp" : "flat"}, retune to play along` : "",
+    d.barsGuessed ? "beat 1 guessed from the chords" : "",
+    "machine transcription, trust your ears",
+  ].filter(Boolean).join(" · ");
+}
+
+// A typed tuning is kept as "custom:D G D G B D" (guitar_tab.py tuning_for).
+const CUSTOM = "custom:";
+
+/** "dgdgbd", "D-G-D-G-B-D" or "Eb Ab Db Gb Bb Eb" as six spaced note names, or
+ *  null. Run together, every b is the note B: flats need the spaces. */
+function readTuning(text) {
+  const parts = text.trim().split(/[\s,\-]+/).filter(Boolean);
+  const names = parts.length === 1 ? parts[0].toUpperCase().match(/[A-G]#?/g) ?? [] : parts;
+  const clean = names.map((n) => n[0].toUpperCase() + n.slice(1).toLowerCase());
+  const whole = parts.length !== 1 || clean.join("").toUpperCase() === parts[0].toUpperCase();
+  return whole && clean.length === 6 && clean.every((n) => /^[A-G][#b]?$/.test(n)) ? clean.join(" ") : null;
+}
+
+/** The tuning and capo of the song being shown; the bass has neither yet. */
+function syncOptions() {
+  const guitar = tabData.getInstrument() === "guitar";
+  if (!tuningSel || !capoSel) return;
+  if (data?.tunings && !tuningSel.options.length) {
+    tuningSel.replaceChildren(...data.tunings.map((x) => new Option(x.name, x.id)), new Option("Custom…", CUSTOM));
+    capoSel.replaceChildren(...Array.from({ length: data.maxCapo + 1 }, (_, i) => new Option(i ? `Capo ${i}` : "No capo", String(i))));
+  }
+  if (guitarOnly) guitarOnly.hidden = !guitar || !tuningSel.options.length;
+  if (!guitar) return;
+  const now = tabData.optionsFor(state.currentJobId);
+  const custom = now.tuning.startsWith(CUSTOM);
+  tuningSel.value = custom ? CUSTOM : now.tuning;
+  if (customInput) {
+    customInput.hidden = !custom;
+    customInput.value = custom ? now.tuning.slice(CUSTOM.length) : "";
+  }
+  capoSel.value = String(now.capo);
+  if (styleSel) styleSel.value = now.style;
+}
+
+function retune(change) {
+  const jobId = state.currentJobId;
+  if (!jobId) return;
+  tabData.setOptions(jobId, change);
+  loadedKey = null;   // the next frame loads it, now or after a load under way
+}
+tuningSel?.addEventListener("change", () => {
+  if (tuningSel.value !== CUSTOM) {
+    retune({ tuning: tuningSel.value });
+    return;
+  }
+  // Nothing changes until the notes are typed.
+  customInput.hidden = false;
+  customInput.focus();
+  setStatus("Type the six strings, lowest first, then press Enter");
+});
+customInput?.addEventListener("change", () => {
+  const notes = readTuning(customInput.value);
+  if (notes) retune({ tuning: CUSTOM + notes });
+  else setStatus("A tuning is six notes, lowest string first, such as D G D G B D");
+});
+customInput?.addEventListener("keydown", (e) => {
+  e.stopPropagation();   // the studio's shortcuts are single letters
+  if (e.key === "Enter") customInput.blur();
+});
+styleSel?.addEventListener("change", () => retune({ style: styleSel.value }));
+capoSel?.addEventListener("change", () => retune({ capo: Number(capoSel.value) }));
+
 async function ensurePeaks(jobId) {
-  if (!jobId || jobId === peaksJob) return;
-  peaksJob = jobId;
+  const key = tabData.keyOf(jobId);
+  if (!jobId || key === peaksKey) return;
+  const name = tabData.getInstrument();
+  peaksKey = key;
   peaks = null;
   try {
     const all = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/stems/peaks.json`).then((r) =>
       r.ok ? r.json() : null,
     );
-    if (jobId === peaksJob) peaks = all?.bass ?? null;
+    if (key === peaksKey) peaks = all?.[name] ?? null;
   } catch {
     peaks = null;   // the strip is a nicety; the tab does not depend on it
   }
@@ -129,13 +224,13 @@ function ensureLoaded() {
   const jobId = state.currentJobId;
   if (!jobId) {
     data = null;
-    loadedJobId = null;
+    loadedKey = null;
     setStatus("Open a track first");
     draw();
     return;
   }
   ensurePeaks(jobId);
-  if (jobId !== loadedJobId || (!data && !loading)) load(jobId);
+  if (tabData.keyOf(jobId) !== loadedKey || (!data && !loading)) load(jobId);
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
@@ -169,7 +264,7 @@ function resize(canvas) {
 function bounds(h) {
   const top = Math.max(9, Math.min(26, h * 0.2));
   const bottom = h - Math.max(7, Math.min(18, h * 0.14));
-  return { top, bottom, gap: (bottom - top) / (STRINGS - 1) };
+  return { top, bottom, gap: (bottom - top) / (strings() - 1) };
 }
 
 function stringY(i, h) {
@@ -202,12 +297,12 @@ function draw() {
   const tStart = timeAt(GUTTER);
   const tEnd = timeAt(w);
 
-  // ── the bass waveform, on the same axis as the notes below it ──
-  const waveH = Math.max(18, Math.round(h * WAVE_FRAC));
+  // ── the stem's waveform, on the same axis as the notes below it ──
+  const waveH = Math.max(18, Math.round(h * (isWide() ? 0.2 : WAVE_FRAC)));
   if (peaks?.length && data?.duration) {
     const mid = waveH / 2;
     const scale = waveH * 0.46;
-    ctx.strokeStyle = PALETTE.bass;
+    ctx.strokeStyle = PALETTE[tabData.getInstrument()];
     ctx.globalAlpha = 0.72;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -235,7 +330,8 @@ function draw() {
   ctx.translate(0, waveH);
   h = h - waveH;
 
-  const names = data?.tuning ?? ["G", "D", "A", "E"];
+  const count = strings();
+  const names = data?.tuning ?? [];
   const { gap } = bounds(h);
   const small = Math.max(7, Math.min(10, gap * 0.5));
   const noteSize = Math.max(8, Math.min(12, gap * 0.62));
@@ -250,7 +346,7 @@ function draw() {
       if (beat < tStart || beat > tEnd) continue;
       const x = Math.round(xAt(beat)) + 0.5;
       ctx.moveTo(x, stringY(0, h) - 6);
-      ctx.lineTo(x, stringY(STRINGS - 1, h) + 6);
+      ctx.lineTo(x, stringY(count - 1, h) + 6);
     }
     ctx.stroke();
 
@@ -262,7 +358,7 @@ function draw() {
       const x = Math.round(xAt(bar.t)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(x, stringY(0, h) - 10);
-      ctx.lineTo(x, stringY(STRINGS - 1, h) + 10);
+      ctx.lineTo(x, stringY(count - 1, h) + 10);
       ctx.stroke();
       ctx.fillText(String(i + 1), x + 3, Math.max(9, stringY(0, h) - small - 3));
     });
@@ -272,10 +368,10 @@ function draw() {
   // the staff and the G the lightest. Drawn one at a time rather than as one
   // batched path, which is what forced them all to the same weight -- and at
   // that weight they read as a faint grid rather than as strings.
-  for (let i = 0; i < STRINGS; i++) {
+  for (let i = 0; i < count; i++) {
     const y = Math.round(stringY(i, h)) + 0.5;
     ctx.strokeStyle = PALETTE.string;
-    ctx.lineWidth = 1 + i * 0.5;
+    ctx.lineWidth = 1 + (i * 1.5) / (count - 1);
     ctx.beginPath();
     ctx.moveTo(GUTTER, y);
     ctx.lineTo(w, y);
@@ -288,7 +384,7 @@ function draw() {
   ctx.font = `600 ${small}px ui-monospace, monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  for (let i = 0; i < STRINGS; i++) ctx.fillText(names[i] ?? "", GUTTER / 2, stringY(i, h));
+  for (let i = 0; i < count; i++) ctx.fillText(names[i] ?? "", GUTTER / 2, stringY(i, h));
 
   // Notes.
   if (data?.notes?.length) {
@@ -323,7 +419,7 @@ function draw() {
     ctx.fillStyle = PALETTE.dim;
     ctx.font = `${Math.max(10, small + 1)}px system-ui, -apple-system, sans-serif`;
     ctx.textAlign = "center";
-    ctx.fillText(data ? "No bass line detected in this stem" : "Loading…", (w + GUTTER) / 2, h / 2);
+    ctx.fillText(data ? `No ${tabData.getInstrument()} line detected in this stem` : "Loading…", (w + GUTTER) / 2, h / 2);
   }
 
   ctx.restore();   // back out of the tab's half
@@ -362,18 +458,27 @@ function safely(fn) {
 
 function tick() {
   if (!open) return;
-  if (state.currentJobId && state.currentJobId !== loadedJobId && !loading) ensureLoaded();
+  if (state.currentJobId && tabData.keyOf(state.currentJobId) !== loadedKey && !loading) ensureLoaded();
   safely(draw);
   raf = requestAnimationFrame(tick);
 }
 
 // ── controls ─────────────────────────────────────────────────────────────────
 
-function setOpen(next) {
+function setOpen(next, instrument = tabData.getInstrument()) {
+  tabData.setInstrument(instrument);
   open = next;
   lastKey = "";
-  if (panel) panel.hidden = !next;
+  if (panel) {
+    panel.hidden = !next;
+    panel.dataset.instrument = instrument;
+    panel.setAttribute("aria-label", `${instrument === "guitar" ? "Guitar" : "Bass"} view`);
+  }
+  if (titleEl) titleEl.textContent = instrument === "guitar" ? "Guitar" : "Bass";
+  syncOptions();
+  syncCloseUp();
   homeFretboard(next);
+  syncLayout();
   syncChip();
   if (next) {
     ensureLoaded();
@@ -385,41 +490,49 @@ function setOpen(next) {
 }
 
 function syncChip() {
-  if (!chip) return;
-  chip.setAttribute("aria-pressed", String(open));
-  chip.classList.toggle("on", open);
+  for (const [name, chip] of chips) {
+    const on = open && name === tabData.getInstrument();
+    chip.setAttribute("aria-pressed", String(on));
+    chip.classList.toggle("on", on);
+  }
 }
 
-/** Put the TAB switch under the Bass lane's name, and keep it there.
+/** Put a TAB switch under the Bass and Guitar lanes' names, and keep it there.
  *
  * The mixer rebuilds its rows whenever the track or the stem selection
  * changes, which throws the button away with them -- hence the observer
  * rather than a one-time insert. */
-function mountChip() {
-  const row = document.querySelector('.lane-header[data-stem="bass"]');
+function mountChips() {
+  for (const name of tabData.INSTRUMENTS) mountChip(name);
+}
+
+function mountChip(name) {
+  const row = document.querySelector(`.lane-header[data-stem="${name}"]`);
   if (!row) return;
+  let chip = chips.get(name);
   const host = row.querySelector(".lane-name-vu") || row;
   if (chip && host.contains(chip)) {
-    syncChip();
     return;
   }
   chip = document.createElement("button");
   chip.type = "button";
   chip.className = "tab-chip";
+  chip.dataset.instrument = name;
   chip.textContent = "TAB";
-  chip.title = "Show this bass line as scrolling tablature";
-  chip.setAttribute("aria-controls", "bass-tab");
+  chip.title = `Show this ${name} line as scrolling tablature`;
+  chip.setAttribute("aria-controls", "bass-view");
   chip.addEventListener("click", (event) => {
     event.stopPropagation();   // the lane row has its own click handling
-    setOpen(!open);
+    setOpen(!(open && tabData.getInstrument() === name), name);
   });
+  chips.set(name, chip);
   host.appendChild(chip);
   syncChip();
 }
 
 const mixerHost = document.querySelector(".mixer-column") || document.getElementById("mixer");
-if (mixerHost) new MutationObserver(mountChip).observe(mixerHost, { childList: true, subtree: true });
-mountChip();
+if (mixerHost) new MutationObserver(mountChips).observe(mixerHost, { childList: true, subtree: true });
+mountChips();
 closeBtn?.addEventListener("click", () => setOpen(false));
 redoBtn?.addEventListener("click", () => state.currentJobId && load(state.currentJobId, { refresh: true }));
 exportBtn?.addEventListener("click", () => {
@@ -428,7 +541,7 @@ exportBtn?.addEventListener("click", () => {
   // file never arrived. The endpoint already sends Content-Disposition, so a
   // plain anchor click is both simpler and not blockable.
   const a = document.createElement("a");
-  a.href = `/api/jobs/${encodeURIComponent(state.currentJobId)}/bass-tab.txt`;
+  a.href = tabData.urlFor(state.currentJobId, "txt");
   a.download = "";
   a.rel = "noopener";
   document.body.appendChild(a);
@@ -437,6 +550,22 @@ exportBtn?.addEventListener("click", () => {
 });
 
 rotateBtn?.addEventListener("click", () => rotateFretboard());
+closeUpBtn?.addEventListener("click", () => toggleCloseUp());
+function syncCloseUp() {
+  closeUpBtn?.setAttribute("aria-pressed", String(isCloseUp()));
+  closeUpBtn?.classList.toggle("on", isCloseUp());
+}
+/** The neck beside the tab, or lying across the view above it. */
+function syncLayout() {
+  if (!panel) return;
+  panel.dataset.neck = layout();
+  lastKey = "";
+  reclampHeight();
+}
+window.addEventListener("stemdeck:neck-changed", () => {
+  syncCloseUp();
+  syncLayout();
+});
 zoomInBtn?.addEventListener("click", () => { pps = Math.min(MAX_PPS, pps * 1.35); draw(); });
 zoomOutBtn?.addEventListener("click", () => { pps = Math.max(MIN_PPS, pps / 1.35); draw(); });
 
@@ -532,7 +661,7 @@ function setHeight(px, persist) {
   const h = Math.round(Math.max(MIN_H, Math.min(MAX_H, availableHeight(), px)));
   panel?.style.setProperty("--bassview-h", `${h}px`);
   lastKey = "";
-  if (persist) storeSet(HEIGHT_KEY, h);
+  if (persist) storeSet(HEIGHT_KEYS[layout()], h);
 }
 
 /**
@@ -544,9 +673,15 @@ function setHeight(px, persist) {
  * Starts at tab.css's own default so a panel that has never been dragged still
  * has something to grow back to.
  */
-const DEFAULT_H = 320;
-let wanted = DEFAULT_H;
-storeGet(HEIGHT_KEY, null).then((h) => { if (h) { wanted = h; setHeight(h, false); } });
+// The neck lying over the tab needs more height than beside it, so each layout
+// keeps its own.
+const DEFAULT_H = { side: 320, wide: 440 };
+const HEIGHT_KEYS = { side: HEIGHT_KEY, wide: `${HEIGHT_KEY}.wide` };
+const wanted = { ...DEFAULT_H };
+const layout = () => (isWide() ? "wide" : "side");
+for (const [name, key] of Object.entries(HEIGHT_KEYS)) {
+  storeGet(key, null).then((h) => { if (h) { wanted[name] = h; reclampHeight(); } });
+}
 
 // The rack opening, collapsing or closing changes how much room there is, and
 // so does the window. Re-apply the height that was actually asked for, so the
@@ -559,8 +694,7 @@ storeGet(HEIGHT_KEY, null).then((h) => { if (h) { wanted = h; setHeight(h, false
 // replaced.
 function reclampHeight() {
   if (!panel || panel.hidden) return;
-  const target = wanted || DEFAULT_H;
-  setHeight(target, false);
+  setHeight(wanted[layout()], false);
 }
 window.addEventListener("stemdeck:layout", reclampHeight);
 window.addEventListener("resize", reclampHeight);
@@ -572,14 +706,14 @@ grip?.addEventListener("pointerdown", (e) => {
   const startH = panel.getBoundingClientRect().height;
   grip.setPointerCapture(e.pointerId);
   panel.classList.add("resizing");
-  const move = (ev) => { wanted = startH + (startY - ev.clientY); setHeight(wanted, false); };
+  const move = (ev) => { wanted[layout()] = startH + (startY - ev.clientY); setHeight(wanted[layout()], false); };
   const up = (ev) => {
     grip.releasePointerCapture(e.pointerId);
     panel.classList.remove("resizing");
     grip.removeEventListener("pointermove", move);
     grip.removeEventListener("pointerup", up);
-    wanted = startH + (startY - ev.clientY);
-    setHeight(wanted, true);
+    wanted[layout()] = startH + (startY - ev.clientY);
+    setHeight(wanted[layout()], true);
   };
   grip.addEventListener("pointermove", move);
   grip.addEventListener("pointerup", up);
@@ -596,8 +730,10 @@ grip?.addEventListener("keydown", (e) => {
 // A new track invalidates the transcription; reload it only if anyone is looking.
 window.addEventListener("stemdeck:job-loaded", () => {
   data = null;
-  loadedJobId = null;
+  loadedKey = null;
   pan = 0;
+  // The next song may have no guitar; the neck in the sidebar goes back to bass.
+  if (!open) tabData.setInstrument("bass");
   followBtn?.setAttribute("aria-pressed", "true");
   followBtn?.classList.add("on");
   if (open) ensureLoaded();
@@ -605,11 +741,12 @@ window.addEventListener("stemdeck:job-loaded", () => {
 
 // The fretboard can trigger the same analysis. Pick it up rather than asking
 // for it again -- the store dedupes the request, but not the render.
-tabData.subscribe(({ jobId, status, data: payload }) => {
-  if (status !== "ready" || jobId !== state.currentJobId || jobId === loadedJobId) return;
+tabData.subscribe(({ jobId, instrument, status, data: payload }) => {
+  const key = tabData.keyOf(jobId, instrument);
+  if (status !== "ready" || key !== tabData.keyOf(state.currentJobId) || key === loadedKey) return;
   data = payload;
-  loadedJobId = jobId;
-  const n = payload.notes?.length ?? 0;
-  setStatus(n ? `${n} notes · standard tuning · machine transcription, trust your ears` : "No bass line found in this stem");
+  loadedKey = key;
+  setStatus(describe(payload));
+  syncOptions();
   draw();
 });

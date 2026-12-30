@@ -72,6 +72,12 @@ def test_bar_lines_follow_the_meter_changes_in_the_grid():
     assert [b["beats"] for b in out] == [4, 4, 2, 2]
 
 
+def test_a_first_bar_that_starts_late_moves_every_bar_line():
+    beats = [i * 0.5 for i in range(12)]
+    out = bass_tab.bar_lines(beats, [{"beat": 1, "beats_per_bar": 4}])
+    assert [(b["beat"], b["beats"]) for b in out] == [(0, 1), (1, 4), (5, 4), (9, 4)]
+
+
 def test_the_grid_the_user_corrected_wins_over_the_detected_one(tmp_path):
     stems = tmp_path / "stems"
     stems.mkdir()
@@ -98,6 +104,18 @@ def test_ascii_tab_bars_the_line_and_keeps_every_cell_two_characters():
     assert len({len(ln) for ln in staff}) == 1
     assert "12" in staff[0]
     assert staff[3].startswith("E|0-")
+
+
+def test_a_downbeat_heard_early_is_printed_in_the_bar_it_starts():
+    data = {
+        "duration": 4.0,
+        "bars": [{"t": 0.0, "beat": 0, "beats": 4}, {"t": 2.0, "beat": 4, "beats": 4}],
+        "notes": [{"t": 1.99, "d": 0.4, "midi": 31, "string": 3, "fret": 3}],
+    }
+    staff = [ln for ln in bass_tab.tab_text(data).split("\n") if ln.startswith("E|")]
+    first, second = staff[0].split("|")[1:3]
+    assert set(first) == {"-"}
+    assert second.startswith("3-")
 
 
 def test_a_stem_with_no_bass_line_says_so_rather_than_printing_empty_staves():

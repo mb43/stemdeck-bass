@@ -39,6 +39,40 @@ Known limits: it is a machine transcription of a machine separation. Roots and
 steady lines come through; fast fills, ghost notes and slides do not. Dead
 notes arrive as pitches. Check anything before you learn it.
 
+### Guitar TAB
+The same view and the same text export for the guitar stem, from the **TAB**
+chip on the Guitar lane.
+
+- `app/pipeline/guitar_worker.py` — the notes, from Spotify's Basic Pitch run
+  as a separate process. pYIN hears one note at a time, so it cannot do chords.
+  The engine is vendored in `app/_vendor/transcribe`;
+  nothing is added to `uv.lock`.
+- `app/pipeline/guitar_tab.py` — the bass solver's idea extended to chords:
+  one note a string, within the reach of one hand and four fingers, barres
+  included.
+- `GET /api/jobs/{id}/guitar-tab.json` and `.txt`, with `tuning` and `capo`.
+  `style` is `picked` or `strummed`: strummed finds the strokes first and
+  writes every string that sounds in each, which fast strumming needs and an
+  arpeggio does not want.
+  A tuning is one of the presets or six typed notes (`custom:D G D G B D`).
+  Only the notes are cached (`stems/guitar-notes.json`), so changing the tuning
+  or correcting the beat grid does not transcribe again.
+
+A recording off concert pitch is shifted to it before listening, by asking the
+model at which shift it hears best. A song a quarter-tone out was all but
+unreadable without it. The view says how far out the recording is.
+
+When the beat grid has no bars, beat one is worked out from where the chords
+change (4/4 only), and left alone when that is not clear. Set the bars in the
+grid editor to overrule it.
+
+Tried and left out: guessing the tuning. It finds open tunings well, but on
+made-up songs in standard it was wrong about as often as right.
+
+Known limits: two guitars share one stem, and distortion adds notes that were
+not played. No bends, slides or hammer-ons. Not on Intel Macs, which have no
+onnxruntime. The Logic export does not carry the guitar's notes yet.
+
 ### Bass view
 A panel under the lanes, its height dragged and remembered.
 
@@ -46,7 +80,11 @@ A panel under the lanes, its height dragged and remembered.
   slots, gauged strings that vibrate when struck (decaying from the attack,
   moving only between the fretted point and the bridge), inlays and position
   numbering, the sounding note filled and the next few outlined so the hand
-  knows where it is going. Rotates in quarter turns.
+  knows where it is going. Rotates in quarter turns. **Close-up** shows six
+  frets at a readable size and slides along with the hand; on for guitar, off
+  for bass, remembered for each. The guitar neck lies across the view above the
+  tab, nut on the left and thin string on top like the tab, with twelve frets
+  in close-up; **Rotate** stands it up beside the tab instead.
 - **Right two thirds** — the bass waveform with the tab directly beneath it on
   one time axis. Wheel across to move through the song, ctrl/cmd to zoom, drag
   to scrub. It follows the playhead until you drag away, then stays put until
@@ -188,9 +226,9 @@ source it was allowed to download.
 Roughly in the order a bass player would miss them.
 
 1. **Loop a phrase from the tab** — drag across the tab to set the loop region.
-2. **Tuning and string count** — drop D, E♭, 5-string. The fingering solver
-   already takes the open-string MIDI numbers as a parameter; it needs a UI and
-   a per-job setting.
+2. **Tuning and string count for the bass** — drop D, E♭, 5-string. The guitar
+   has the controls and the per-song setting; the bass solver still reads its
+   strings from module constants.
 3. **Chords above the staff** — the bass gives the root per beat and a chroma
    analysis of the guitar and piano stems gives the quality. The single best
    "where am I" anchor still missing from the printed tab.
@@ -205,8 +243,8 @@ Roughly in the order a bass player would miss them.
    means a pitch track of the doubled stem (the same pYIN used for the bass)
    and crossfading between buses at note boundaries, where the switch is
    masked. A humanise control belongs here too.
-9. **Same treatment for guitar** — the pipeline is not bass-specific, but
-   polyphony needs a different transcription model.
+9. **Guitar notes in the Logic export** — the transcription exists; the export
+   only writes the bass line.
 10. **MusicXML / Guitar Pro export** — so the transcription can leave the app.
 11. **Live input** — bass is monophonic, which is the whole ballgame: real-time
     YIN in an AudioWorklet, ~20–30 ms, feeding the fretboard renderer that
@@ -220,7 +258,7 @@ Roughly in the order a bass player would miss them.
 ```
 ./run.sh start          # http://localhost:8000
 RELOAD=1 ./run.sh restart   # auto-reload while editing Python
-python -m pytest tests/test_bass_tab.py tests/test_logic_export.py
+python -m pytest tests/test_bass_tab.py tests/test_guitar_tab.py tests/test_logic_export.py
 ```
 
 Two tests are what prove the fork still hangs together: one that the fingering

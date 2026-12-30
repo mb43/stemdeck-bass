@@ -47,6 +47,8 @@ data/
 jobs/
 cache/
 models/
+# The vendored note engine has a data/ folder of its own.
+!app/_vendor/transcribe/**/data/
 settings.json
 .run/
 .build

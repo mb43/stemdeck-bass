@@ -18,6 +18,14 @@
   position: relative;
 }
 .bassview[hidden] { display: none; }
+/* The same view shows either instrument, in its stem's colour. */
+.bassview, .tab-chip { --tab-stem: var(--bass); }
+.bassview[data-instrument="guitar"], .tab-chip[data-instrument="guitar"] { --tab-stem: var(--guitar); }
+.bassview-guitar { display: flex; align-items: center; gap: 6px; }
+.bassview-guitar[hidden] { display: none; }
+.bassview-guitar input { width: 118px; cursor: text; }
+.bassview-guitar input[hidden] { display: none; }
+.bassview-guitar select { padding: 0 6px; max-width: 170px; }
 
 /* Drag the top edge. A wide hit area over a thin visible line, because a
    1px target is a target nobody hits. */
@@ -59,7 +67,7 @@
   font-weight: 600;
   letter-spacing: 0.09em;
   text-transform: uppercase;
-  color: var(--bass);
+  color: var(--tab-stem);
 }
 .bassview-status {
   font-size: 11px;
@@ -110,7 +118,17 @@
   display: flex;
   min-height: 0;
 }
-.bassview-tab { flex: 1; min-width: 0; position: relative; }
+.bassview-tab { flex: 1; min-width: 0; min-height: 0; position: relative; }
+/* Lying down, the neck takes the full width with the tab under it, strings in
+   the same order in both. */
+.bassview[data-neck="wide"] .bassview-body { flex-direction: column; }
+.bassview[data-neck="wide"] .bassview-fret {
+  flex: 0 0 46%;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+}
+.bassview[data-neck="wide"] .fretboard { padding-top: 4px; padding-bottom: 4px; }
+.bassview[data-neck="wide"] .fretboard-head { margin-bottom: 0; }
 .bassview-canvas { display: block; width: 100%; height: 100%; }
 
 /* The fretboard moves in here from the sidebar rather than being duplicated,
@@ -124,7 +142,7 @@
   background: transparent;
 }
 
-/* ── The TAB switch on the Bass lane ── */
+/* ── The TAB switch on the Bass and Guitar lanes ── */
 /* Reverse-filled in the stem's own colour so it reads as belonging to that
    track rather than to the chrome -- dimmed when off, full when showing. */
 .tab-chip {
@@ -137,7 +155,7 @@
   letter-spacing: 0.1em;
   line-height: 1.5;
   color: #0b0f12;
-  background: var(--bass);
+  background: var(--tab-stem);
   border: 0;
   border-radius: 3px;
   opacity: 0.42;
@@ -147,7 +165,7 @@
 .tab-chip:hover { opacity: 0.72; }
 .tab-chip.on {
   opacity: 1;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bass) 45%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--tab-stem) 45%, transparent);
 }
 .tab-chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 

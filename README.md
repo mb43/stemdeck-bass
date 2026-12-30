@@ -38,6 +38,7 @@
 >
 > - **Bass tab, in real time.** The bass stem is transcribed to tablature that scrolls with the
 >   audio, with a fretboard beside it lighting up the notes as they are played. Export it as text.
+> - **Guitar tab, chords included.** The same view for the guitar stem, in any tuning, with a capo.
 > - **Export to Logic.** One zip: a multi-track MIDI file with a sensible instrument per stem, the
 >   stems themselves, and the tab. Drag it in and the tempo map already lines up.
 > - **Duplicate a stem and put effects on the copy** — harmonies in 3rds and 5ths, chorus, delay,
@@ -59,7 +60,7 @@
 >
 > Open <http://localhost:8000>, drop a song on the bar at the top, and wait — the first run also
 > downloads the separation model, so it takes a few minutes longer than later ones. When it has
-> finished, click **TAB** under the Bass track to bring up the neck and the tablature.
+> finished, click **TAB** under the Bass or Guitar track to bring up the neck and the tablature.
 >
 > `./run.sh stop`, `restart` and `status` do what you would expect. On Windows, follow upstream's
 > PowerShell instructions further down; they work here unchanged.

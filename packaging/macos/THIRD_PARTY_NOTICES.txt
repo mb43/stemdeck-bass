@@ -18,3 +18,11 @@ The runtime pack includes its own dependency inventory under
 runtime/licenses/pip-list.json. Before public release, generate and include
 full license texts for every packaged dependency and verify the exact FFmpeg
 build license/provenance.
+
+Basic Pitch, with pretty-midi, mir-eval, mido and importlib-resources
+License: Apache License 2.0 (Basic Pitch, importlib-resources),
+         MIT (pretty-midi, mir-eval, mido)
+Website: https://github.com/spotify/basic-pitch
+The guitar tab's notes. The packages are in app/_vendor/transcribe/, each with
+its license text in its .dist-info folder. Basic Pitch's NOTICE file is
+app/_vendor/transcribe/basic_pitch-0.4.0.dist-info/NOTICE.

@@ -27,6 +27,14 @@ Uvicorn
 License: BSD
 Website: https://www.uvicorn.org/
 
+Basic Pitch, with pretty-midi, mir-eval, mido and importlib-resources
+License: Apache License 2.0 (Basic Pitch, importlib-resources),
+         MIT (pretty-midi, mir-eval, mido)
+Website: https://github.com/spotify/basic-pitch
+The guitar tab's notes. The packages are in app/_vendor/transcribe/, each with
+its license text in its .dist-info folder. Basic Pitch's NOTICE file is
+app/_vendor/transcribe/basic_pitch-0.4.0.dist-info/NOTICE.
+
 yt-dlp
 License: Unlicense
 Website: https://github.com/yt-dlp/yt-dlp

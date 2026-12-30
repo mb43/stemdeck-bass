@@ -11,6 +11,7 @@
 
 import * as state from "./state.js";
 import * as tabData from "./tabData.js";
+import { CLOSE_FRETS, WIDE_FRETS, planWindows, windowAt } from "./neckWindow.js";
 import { storeGet, storeSet } from "./utils.js";
 
 const panel = document.getElementById("fretboard");
@@ -19,11 +20,12 @@ const readout = document.getElementById("fretboard-readout");
 const prompt = document.getElementById("fretboard-prompt");
 const promptBtn = document.getElementById("fretboard-load");
 
-// Left to right on the diagram. tab.js indexes strings from the G side (index
-// 0 = G, as tab is written), so the two orders are mirror images: index 3 (E)
-// is the leftmost column here.
-const STRING_NAMES = ["E", "A", "D", "G"];
-const OPEN_MIDI = [28, 33, 38, 43];
+// Left to right on the diagram. The notes index strings from the highest (0 =
+// the G of a bass, as tab is written), so the two orders are mirror images: the
+// low E is the leftmost column here. The names come with the transcription;
+// these stand in until there is one.
+const DEFAULT_NAMES = { bass: ["E", "A", "D", "G"], guitar: ["E", "A", "D", "G", "B", "e"] };
+const stringNames = () => (data?.tuning ? [...data.tuning].reverse() : DEFAULT_NAMES[tabData.getInstrument()]);
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const SINGLE_DOTS = [3, 5, 7, 9, 15, 17, 19, 21];
 const DOUBLE_DOTS = [12, 24];
@@ -39,7 +41,7 @@ const RING_DECAY = 0.22;
 const RING_AMPLITUDE = 3.6;
 
 let data = null;
-let jobId = null;
+let shown = null;     // which job's which instrument: tabData.keyOf
 let cursor = null;
 let frets = 12;
 let raf = null;
@@ -58,18 +60,67 @@ let stalled = 0;
 // 0 is nut-at-the-top. The neck is drawn in its own upright coordinate space
 // and the whole thing is turned by the canvas transform, so every measurement
 // below stays in one orientation no matter which way it ends up facing.
-let rotation = 0;
-const ROTATION_KEY = "stemdeck.fretboard.rotation";
-storeGet(ROTATION_KEY, 0).then((r) => {
-  rotation = Number(r) % 360 || 0;
-  dirty = true;
-});
+//
+// Each instrument keeps its own. The guitar starts lying down with the nut on
+// the left and the thin string on top, the way the tab under it reads.
+const ROTATION_KEYS = { bass: "stemdeck.fretboard.rotation", guitar: "stemdeck.fretboard.rotation.guitar" };
+const rotations = { bass: 0, guitar: 270 };
+for (const [name, key] of Object.entries(ROTATION_KEYS)) {
+  storeGet(key, null).then((r) => {
+    if (r !== null) rotations[name] = Number(r) % 360 || 0;
+    dirty = true;
+    replan();
+    announce();
+  });
+}
+
+/** Whether the neck lies across the full width of the view, over the tab. */
+export const isWide = () => tabData.getInstrument() === "guitar" && rotations.guitar % 180 !== 0;
+
+/** The turn being drawn. In the sidebar, narrow and tall, a guitar neck stands. */
+function rotationNow() {
+  const name = tabData.getInstrument();
+  return name === "guitar" && !panel.closest(".bassview") ? 0 : rotations[name];
+}
 
 /** Turn the neck a quarter turn. Exported so the bass view's button can call it. */
 export function rotate(by = 90) {
-  rotation = (((rotation + by) % 360) + 360) % 360;
-  storeSet(ROTATION_KEY, rotation);
+  const name = tabData.getInstrument();
+  rotations[name] = (((rotations[name] + by) % 360) + 360) % 360;
+  storeSet(ROTATION_KEYS[name], rotations[name]);
   dirty = true;
+  replan();
+  announce();
+  draw();
+}
+
+// The close-up (neckWindow.js), remembered for each instrument. A bass line
+// sits in one place and reads well on the whole neck, so only the guitar
+// starts with it.
+const CLOSE_KEY = "stemdeck.fretboard.closeup";
+let closeUp = { bass: false, guitar: true };
+let stops = [];
+const closeRows = () => (isWide() && rotationNow() ? WIDE_FRETS : CLOSE_FRETS);
+let planned = 0;
+function replan() {
+  planned = closeRows();
+  stops = planWindows(data?.notes, planned);
+}
+storeGet(CLOSE_KEY, null).then((v) => {
+  closeUp = { ...closeUp, ...v };
+  dirty = true;
+  announce();
+});
+export const isCloseUp = () => closeUp[tabData.getInstrument()];
+function announce() {
+  window.dispatchEvent(new CustomEvent("stemdeck:neck-changed"));
+}
+
+export function toggleCloseUp() {
+  closeUp = { ...closeUp, [tabData.getInstrument()]: !isCloseUp() };
+  storeSet(CLOSE_KEY, closeUp);
+  dirty = true;
+  announce();
   draw();
 }
 
@@ -96,8 +147,8 @@ const PALETTE = {
 };
 
 const noteName = (midi) => `${NOTE_NAMES[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1}`;
-// tab.js counts strings from G; the diagram counts from E.
-const column = (tabString) => 3 - tabString;
+// The tab counts strings from the highest; the diagram counts from the lowest.
+const column = (tabString) => stringNames().length - 1 - tabString;
 
 function currentTime() {
   const src = state.audioEngine ?? state.multitrack;
@@ -113,29 +164,36 @@ function adopt(payload) {
   // Size the neck to the song, once, rather than per frame: a range that
   // rescales mid-phrase makes the same note appear to move.
   const highest = (payload?.notes || []).reduce((m, n) => Math.max(m, n.fret), 0);
-  frets = Math.max(7, Math.min(20, highest + 1));
+  frets = Math.max(7, Math.min(tabData.getInstrument() === "guitar" ? 22 : 20, highest + 1));
+  ringing.clear();
+  replan();
   showPrompt(false);
   dirty = true;
   draw();
 }
 
+const working = () => `Transcribing the ${tabData.getInstrument()} stem — about a minute, once per track…`;
+
 function showPrompt(on, text) {
   if (!prompt) return;
+  if (promptBtn) promptBtn.textContent = `Transcribe the ${tabData.getInstrument()}`;
   prompt.hidden = !on;
   if (text) prompt.querySelector(".fretboard-prompt-text").textContent = text;
 }
 
 function sync() {
   const id = state.currentJobId;
-  if (id === jobId) return;
-  jobId = id;
+  const key = tabData.keyOf(id);
+  if (key === shown) return;
+  shown = key;
+  ringing.clear();
   data = null;
   cursor = null;
   if (readout) readout.textContent = "";
   const have = tabData.peek(id);
   if (have) adopt(have);
   else {
-    showPrompt(true, tabData.isLoading(id) ? "Transcribing…" : "Show this bass line on the neck");
+    showPrompt(true, tabData.isLoading(id) ? "Transcribing…" : `Show this ${tabData.getInstrument()} line on the neck`);
     draw();
   }
 }
@@ -143,7 +201,7 @@ function sync() {
 promptBtn?.addEventListener("click", async () => {
   const id = state.currentJobId;
   if (!id) return;
-  showPrompt(true, "Transcribing the bass stem — about a minute, once per track…");
+  showPrompt(true, working());
   try {
     await tabData.load(id);
   } catch (err) {
@@ -151,14 +209,14 @@ promptBtn?.addEventListener("click", async () => {
   }
 });
 
-tabData.subscribe(({ jobId: id, status, data: payload }) => {
-  if (id !== state.currentJobId) return;
+tabData.subscribe(({ jobId: id, instrument, status, data: payload }) => {
+  if (id !== state.currentJobId || instrument !== tabData.getInstrument()) return;
   if (status === "ready") adopt(payload);
-  else if (status === "loading") showPrompt(true, "Transcribing the bass stem — about a minute, once per track…");
+  else if (status === "loading") showPrompt(true, working());
 });
 
 window.addEventListener("stemdeck:job-loaded", () => {
-  jobId = null;
+  shown = null;
   sync();
 });
 
@@ -175,16 +233,16 @@ function resize() {
   }
 }
 
-function geometry(w, h) {
-  const left = 38;                 // gutter for fret numbers
-  const right = w - 12;
-  const top = 22;                  // room for the open-string row above the nut
+function geometry(w, h, from, rows, wide) {
+  const left = wide ? 24 : 38;     // gutter for fret numbers
+  const right = w - (wide ? 11 : 18);   // room for a dot on the outer string
+  const top = 38;                  // the string names, then the open-string row
   const bottom = h - 8;
   // The outer strings ARE the edges of the neck. Spacing them a half-column in
   // from the board left the E and the G floating in the middle of the wood,
   // which is not what a neck looks like -- the low E sits at the edge and your
   // thumb knows it.
-  const colW = (right - left) / 3;
+  const colW = (right - left) / (stringNames().length - 1);
   const EDGE = 5;                  // the sliver of fingerboard outside them
   const nutH = 5;
   return {
@@ -199,12 +257,13 @@ function geometry(w, h) {
     // Where the speaking length of the string begins: the front edge of the
     // nut, not the top of the board.
     stringTop: top + nutH,
-    rowH: (bottom - top) / frets,
+    rowH: (bottom - top) / rows,
     x: (col) => left + colW * col,
     // Frets are drawn as bands; a note sits in the middle of its band, and an
     // open string sits above the nut entirely.
-    y: (fret) => (fret === 0 ? top - 12 : top + (bottom - top) * ((fret - 0.5) / frets)),
-    fretLineY: (fret) => top + (bottom - top) * (fret / frets),
+    y: (fret) => (fret === 0 ? top - 13 : top + (bottom - top) * ((fret - 0.5 - from) / rows)),
+    fretLineY: (fret) => top + (bottom - top) * ((fret - from) / rows),
+    inView: (fret) => fret === 0 || (fret > from + 0.4 && fret < from + rows + 0.6),
   };
 }
 
@@ -216,6 +275,7 @@ function draw() {
   const w = canvas.width / dpr;
   const h = canvas.height / dpr;
   const t = currentTime();
+  const rotation = rotationNow();
   const size = `${w}x${h}|${rotation}`;
   if (!dirty && t === lastT && data === lastData && size === lastSize) return;
   dirty = false;
@@ -229,7 +289,15 @@ function draw() {
   const turned = rotation === 90 || rotation === 270;
   const lw = turned ? h : w;
   const lh = turned ? w : h;
-  const g = geometry(lw, lh);
+  const close = isCloseUp();
+  if (close && planned !== closeRows()) replan();
+  const from = close ? windowAt(stops, t) : 0;
+  const rows = close ? planned : frets;
+  const g = geometry(lw, lh, from, rows, isWide() && turned);
+  const firstFret = Math.floor(from) + 1;
+  const lastFret = Math.ceil(from + rows);
+  const names = stringNames();
+  const count = names.length;
 
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -249,10 +317,11 @@ function draw() {
 
   // Inlays, under the strings so they read as part of the wood.
   ctx.fillStyle = PALETTE.inlay;
-  for (let f = 1; f <= frets; f++) {
+  for (let f = firstFret; f <= lastFret; f++) {
     const cy = g.y(f);
+    if (cy < g.top || cy > g.bottom) continue;
     if (DOUBLE_DOTS.includes(f)) {
-      for (const c of [0.5, 2.5]) {
+      for (const c of [0.5, count - 1.5]) {
         ctx.beginPath();
         ctx.arc(g.x(c), cy, 4.5, 0, Math.PI * 2);
         ctx.fill();
@@ -269,24 +338,25 @@ function draw() {
   // column of digits nobody reads, and the inlays already say where you are.
   const numberSize = Math.max(10, Math.min(13, g.rowH * 0.55));
   ctx.font = `600 ${numberSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  ctx.textAlign = "right";
+  ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  for (let f = 1; f <= frets; f++) {
+  for (let f = firstFret; f <= lastFret; f++) {
     const fy = Math.round(g.fretLineY(f)) + 0.5;
+    if (fy > g.bottom + 1) continue;
     ctx.strokeStyle = PALETTE.fret;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
     ctx.moveTo(g.boardLeft, fy);
     ctx.lineTo(g.boardRight, fy);
     ctx.stroke();
-    if (f === 1 || SINGLE_DOTS.includes(f) || DOUBLE_DOTS.includes(f)) {
+    if (close || f === 1 || SINGLE_DOTS.includes(f) || DOUBLE_DOTS.includes(f)) {
       ctx.fillStyle = PALETTE.dim;
-      ctx.fillText(String(f), g.boardLeft - 5, g.y(f));
+      write(ctx, String(f), g.boardLeft - (turned ? 9 : 5 + numberSize * 0.6), g.y(f));
     }
   }
 
-  const { current, upcoming } = cursor ? cursor(t) : { current: null, upcoming: [] };
-  if (current) ringing.set(column(current.string), { attack: current.t, fret: current.fret });
+  const { sounding, upcoming } = cursor ? cursor(t) : { sounding: [], upcoming: [] };
+  for (const n of sounding) ringing.set(column(n.string), { attack: n.t, fret: n.fret });
   for (const [col, ring] of ringing) {
     const age = t - ring.attack;
     if (age < 0 || age > RING_SEC) ringing.delete(col);
@@ -294,8 +364,8 @@ function draw() {
 
   // Strings, thickest on the left. Drawn before the nut so the nut can sit on
   // top of them and the slots can be cut back in over it.
-  const gauge = (c) => 4.4 - c * 0.75;
-  for (let c = 0; c < 4; c++) {
+  const gauge = (c) => (count === 4 ? 4.4 - c * 0.75 : Math.max(0.9, 3.6 - c * 0.5));
+  for (let c = 0; c < count; c++) {
     const x = Math.round(g.x(c)) + 0.5;
     ctx.strokeStyle = PALETTE.string;
     ctx.lineWidth = gauge(c);
@@ -313,14 +383,18 @@ function draw() {
   // The nut: a bar of bone the strings are seated in, with a shadow under its
   // front edge. A line the same shape as a fret was never going to read as the
   // end of the neck.
-  ctx.fillStyle = PALETTE.nut;
-  ctx.fillRect(g.boardLeft, g.top, g.boardRight - g.boardLeft, g.nutH);
-  ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
-  ctx.fillRect(g.boardLeft, g.top + g.nutH, g.boardRight - g.boardLeft, 1.2);
+  // Up the neck the view starts at a fret instead, and the nut is out of it.
+  const atNut = from < 0.05;
+  if (atNut) {
+    ctx.fillStyle = PALETTE.nut;
+    ctx.fillRect(g.boardLeft, g.top, g.boardRight - g.boardLeft, g.nutH);
+    ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
+    ctx.fillRect(g.boardLeft, g.top + g.nutH, g.boardRight - g.boardLeft, 1.2);
+  }
 
   // Each string carries on a fraction past the nut and sits in its own slot.
   ctx.textAlign = "center";
-  for (let c = 0; c < 4; c++) {
+  for (let c = 0; c < count; c++) {
     const x = Math.round(g.x(c)) + 0.5;
     const width = gauge(c);
     ctx.strokeStyle = PALETTE.string;
@@ -330,12 +404,14 @@ function draw() {
     ctx.lineTo(x, g.top);
     ctx.stroke();
 
-    ctx.strokeStyle = "rgba(24, 26, 28, 0.55)";   // the groove
-    ctx.lineWidth = width;
-    ctx.beginPath();
-    ctx.moveTo(x, g.top);
-    ctx.lineTo(x, g.top + g.nutH);
-    ctx.stroke();
+    if (atNut) {
+      ctx.strokeStyle = "rgba(24, 26, 28, 0.55)";   // the groove
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(x, g.top);
+      ctx.lineTo(x, g.top + g.nutH);
+      ctx.stroke();
+    }
     ctx.strokeStyle = PALETTE.string;             // the string down inside it
     ctx.lineWidth = Math.max(1, width * 0.55);
     ctx.beginPath();
@@ -345,25 +421,28 @@ function draw() {
 
     ctx.fillStyle = PALETTE.dim;
     ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(STRING_NAMES[c], x, 7);
+    write(ctx, names[c], x, 7);
   }
 
   // What is coming, faintest first, so the eye reads the order.
-  upcoming.forEach((n, i) => {
+  upcoming.forEach((n) => {
     const wait = n.t - t;
     if (wait > LOOKAHEAD_SEC) return;
-    const alpha = Math.max(0.12, (1 - i * 0.28) * (1 - wait / LOOKAHEAD_SEC) * 0.55);
+    const alpha = Math.max(0.12, (1 - n.ahead * 0.28) * (1 - wait / LOOKAHEAD_SEC) * 0.55);
     marker(ctx, g, n, { fill: false, alpha });
   });
 
-  if (current) marker(ctx, g, current, { fill: true, alpha: 1 });
+  for (const n of sounding) marker(ctx, g, n, { fill: true, alpha: 1 });
 
   ctx.restore();
 
   if (readout && data) {
-    readout.textContent = current
-      ? `${noteName(current.midi)} · ${STRING_NAMES[column(current.string)]} string · ${current.fret === 0 ? "open" : "fret " + current.fret}`
-      : "";
+    const [only] = sounding;
+    readout.textContent = sounding.length > 1
+      ? [...sounding].sort((a, b) => a.midi - b.midi).map((n) => noteName(n.midi)).join(" ")
+      : only
+        ? `${noteName(only.midi)} · ${names[column(only.string)]} string · ${only.fret === 0 ? "open" : "fret " + only.fret}`
+        : "";
   }
 }
 
@@ -376,7 +455,7 @@ function draw() {
  * attack.
  */
 function pluck(ctx, g, x, age, fret, col) {
-  const yTop = fret === 0 ? g.stringTop : g.fretLineY(fret);
+  const yTop = fret === 0 ? g.stringTop : Math.min(g.bottom, Math.max(g.stringTop, g.fretLineY(fret)));
   const yBottom = g.bottom;
   const amp = RING_AMPLITUDE * Math.exp(-age / RING_DECAY);
   const swing = Math.sin(age * (9 + col * 1.6) * Math.PI * 2);
@@ -392,10 +471,28 @@ function pluck(ctx, g, x, age, fret, col) {
   ctx.stroke();
 }
 
+/** Text the right way up, whichever way the neck is turned. */
+function write(ctx, text, x, y) {
+  const turn = rotationNow();
+  if (!turn) {
+    ctx.fillText(text, x, y);
+    return;
+  }
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate((-turn * Math.PI) / 180);
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
 function marker(ctx, g, note, { fill, alpha }) {
+  if (!g.inView(note.fret)) return;
   const x = g.x(column(note.string));
   const y = g.y(note.fret);
-  const r = Math.min(13, g.colW * 0.42, g.rowH * 0.42);
+  // Never under a readable size: a part that reaches the 15th fret makes the
+  // rows shorter than the dot, and a dot over a fretwire still reads.
+  // An open string's dot has the row between the names and the nut to itself.
+  const r = Math.max(8, Math.min(note.fret ? 13 : 10, g.colW * 0.42, g.rowH * 0.42));
 
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -413,7 +510,7 @@ function marker(ctx, g, note, { fill, alpha }) {
   ctx.font = `600 ${Math.round(r * 0.95)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(String(note.fret), x, y + 0.5);
+  write(ctx, String(note.fret), x, y + 0.5);
   ctx.restore();
 }
 
